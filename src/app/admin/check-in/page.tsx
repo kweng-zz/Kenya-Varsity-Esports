@@ -166,7 +166,9 @@ export default function CheckInPage() {
       try {
         const [configsRes, eventsRes] = await Promise.all([
           fetch('/api/admin/events/tickets', { cache: 'no-store' }),
-          fetch('/api/events?limit=100', { cache: 'no-store' }),
+          // Use the admin events endpoint (no date/status filtering) so ticketed
+          // events that have already started are still available for gate check-in.
+          fetch('/api/admin/events', { cache: 'no-store' }),
         ]);
 
         const configsJson = await configsRes.json().catch(() => null);
@@ -176,7 +178,7 @@ export default function CheckInPage() {
         const eventsJson = await eventsRes.json().catch(() => null);
         const eventsApiOk = eventsJson?.success === true && Array.isArray(eventsJson.data);
         const liveEvents: { $id: string; title: string; date?: string }[] = eventsApiOk
-          ? eventsJson.data
+          ? eventsJson.data.map((e: any) => ({ $id: e.id, title: e.title, date: e.date || undefined }))
           : [];
 
         // Ticket configs only count for events that are still listed
@@ -184,24 +186,19 @@ export default function CheckInPage() {
           configs.filter((c) => c.isActive !== false).map((c) => c.eventId)
         );
 
-        const startOfToday = new Date();
-        startOfToday.setHours(0, 0, 0, 0);
-
+        // Gate check-in must show every ticketed event regardless of date/status,
+        // so admins can scan QR codes on event day (and for late/overnight
+        // check-in afterwards). Do not filter by date here.
         const options = liveEvents
           .filter((e) => configEventIds.has(e.$id))
-          .filter((e) => {
-            if (!e.date) return true;
-            const parsed = Date.parse(e.date);
-            return Number.isNaN(parsed) || parsed >= startOfToday.getTime();
-          })
           .map((e) => ({ id: e.$id, title: e.title }))
           .sort((a, b) => a.title.localeCompare(b.title));
 
-        if (eventsApiOk) {
-          // Trust the live events list even when empty (truly no current events)
+        if (eventsApiOk && options.length > 0) {
           setEvents(options);
         } else {
-          // Fallback when the events API is unavailable: use configs as-is
+          // Fallback: use ticket configs directly so admins can still scan even
+          // if the events list is empty or event ids don't line up.
           const fallback = Array.from(
             new Map(configs.map((c) => [c.eventId, c.eventTitle])).entries()
           ).map(([id, title]) => ({ id, title }));

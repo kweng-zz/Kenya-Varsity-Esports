@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Client, Databases, Query } from 'node-appwrite';
+import { Client, Databases, Query, ID, Permission, Role } from 'node-appwrite';
 import { ticketService, parsePurchaseTickets, EventTicket, EventTicketPurchase } from '@/lib/tickets';
 import { verifyAdminAuth } from '@/lib/middleware/admin-auth';
 import { approveRegistration } from '@/lib/tournaments/approveRegistration';
@@ -141,8 +141,61 @@ async function resolveTournamentRegistration(
   }
 
   if (!registration) {
+    // The buyer paid for a ticket but never completed a tournament
+    // registration. Create a participant record directly from the purchase
+    // info so they still appear in the participants list for this event.
+    let participantCreated = false;
+    try {
+      const PART_COLLECTION_ID =
+        process.env.NEXT_PUBLIC_APPWRITE_PARTICIPANTS_COLLECTION_ID || 'participants';
+      const tournamentSlug =
+        (tournament.slug as string) ||
+        (tournament.gameName
+          ? String(tournament.gameName).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '')
+          : 'unknown');
+
+      // Avoid duplicate participant records on repeated scans.
+      let existing: any = null;
+      try {
+        const res = await db.listDocuments(DB_ID, PART_COLLECTION_ID, [
+          Query.equal('teamLeaderEmail', purchase.userEmail || ''),
+          Query.equal('tournamentSlug', tournamentSlug),
+          Query.limit(1),
+        ]);
+        existing = res.documents[0] || null;
+      } catch {
+        existing = null;
+      }
+
+      if (existing) {
+        participantCreated = true;
+      } else {
+        await db.createDocument(DB_ID, PART_COLLECTION_ID, ID.unique(), {
+          tournamentSlug,
+          teamName: purchase.userName || 'Ticket buyer',
+          teamLeader: purchase.userName || 'Ticket buyer',
+          teamLeaderEmail: purchase.userEmail || '',
+          teamLeaderPhone: '',
+          university: '',
+          members: '[]',
+          registrationDate: new Date().toISOString(),
+          status: 'approved',
+          paymentStatus: 'paid',
+          totalMembers: 1,
+        }, [
+          Permission.read(Role.users()),
+          Permission.update(Role.team('admins')),
+          Permission.delete(Role.team('admins')),
+        ]);
+        console.log(`✅ Participant created from ticket purchase for ${purchase.userEmail}`);
+        participantCreated = true;
+      }
+    } catch (partError) {
+      console.error('Failed to create participant from ticket purchase:', partError);
+    }
+
     return {
-      state: 'none',
+      state: participantCreated ? 'approved_now' : 'none',
       tournamentId: sourceId,
       tournamentTitle,
       playerName: purchase.userName,
